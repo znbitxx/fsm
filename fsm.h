@@ -2,19 +2,15 @@
 #define UTILS_FSM_FSM_H
 
 #include <atomic>
+#include <cassert>
 #include <cstddef>
 #include <functional>
 #include <mutex>
 #include <queue>
 #include <stdexcept>
 #include <string>
-#include <thread>  // 【新增】提供 std::this_thread::yield() 支持
-#include <unordered_map>
-#include <utility>
-#include <utils/ns.h>
+#include <thread>
 #include <vector>
-
-UTILS_NS_BEGIN
 
 namespace fsm {
 
@@ -33,278 +29,269 @@ namespace detail {
     constexpr size_t toIndex( Enum value ) noexcept {
         return static_cast<size_t>( value );
     }
-
-    struct StateEventHash {
-        size_t operator()( const std::pair<size_t, size_t>& key ) const noexcept {
-            return key.first ^ ( key.second + 0x9e3779b9 + ( key.first << 6 ) + ( key.first >> 2 ) );
-        }
-    };
 }  // namespace detail
 
 template <typename StateEnum,
           typename EventEnum,
-          typename EventContext     = EmptyContext,
-          size_t StateCapacity      = 32,
-          size_t TransitionCapacity = 128>
+          typename EventContext = EmptyContext,
+          size_t StateCapacity  = 32,
+          size_t EventCapacity  = 128>
 struct Fsm {
     using Guard          = std::function<bool( const EventContext& )>;
     using Action         = std::function<void( const EventContext& )>;
-    using StateCallback  = std::function<void()>;
-    using InternalAction = std::function<void( const EventContext& )>;
     using UnknownHandler = std::function<void( StateEnum from, EventEnum event, const EventContext& )>;
+    using EnumToString   = std::function<std::string( int )>;
+    using Logger         = std::function<void( const std::string& )>;
 
-    using EnumToString = std::function<std::string( int )>;
-    using Logger       = std::function<void( const std::string& )>;
-
+    // ──────────────────────── 构造 / 生命周期 ────────────────────────
     explicit Fsm( StateEnum initial_state, size_t max_queue_size = 100 )
-        : _current_state( initial_state )
-        , _started( false )
-        , _fatal_error( false )
-        , _max_queue_size( max_queue_size ) {
-        _enter_map.reserve( StateCapacity );
-        _exit_map.reserve( StateCapacity );
-        _internal_map.reserve( StateCapacity );
-        _transition_map.reserve( TransitionCapacity );
-        _global_transition_map.reserve( StateCapacity );
-    }
+        : _state( initial_state )
+        , _max_queue( max_queue_size ) {}
 
     Fsm( const Fsm& )            = delete;
     Fsm& operator=( const Fsm& ) = delete;
 
-    void onEnter( StateEnum state, StateCallback callback ) {
-        _enter_map[ detail::toIndex( state ) ] = std::move( callback );
+    // ──────────────────────── 规则注册 API ────────────────────────
+
+    /// 绑定一个状态转移：from + event → to
+    /// 若 from == to 则为"自转移"（内部动作），状态不变但 action 触发
+    /// guard 返回 false 时跳过本条规则，继续尝试同组下一条
+    Fsm& bind( StateEnum from, EventEnum event, StateEnum to, Guard guard = {}, Action action = {} ) {
+        auto si = detail::toIndex( from );
+        auto ei = detail::toIndex( event );
+        if ( si >= StateCapacity )
+            throw std::out_of_range( "[FSM] State index " + std::to_string( si ) + " >= capacity " + std::to_string( StateCapacity ) );
+        if ( ei >= EventCapacity )
+            throw std::out_of_range( "[FSM] Event index " + std::to_string( ei ) + " >= capacity " + std::to_string( EventCapacity ) );
+        _table[ si ][ ei ].push_back( Rule{ to, std::move( guard ), std::move( action ) } );
+        return *this;
     }
 
-    void onExit( StateEnum state, StateCallback callback ) {
-        _exit_map[ detail::toIndex( state ) ] = std::move( callback );
+    /// 绑定全局转移：任意状态下收到 event → to（优先级高于状态转移）
+    Fsm& bindGlobal( EventEnum event, StateEnum to, Guard guard = {}, Action action = {} ) {
+        auto ei = detail::toIndex( event );
+        if ( ei >= EventCapacity )
+            throw std::out_of_range( "[FSM] Event index " + std::to_string( ei ) + " >= capacity " + std::to_string( EventCapacity ) );
+        _global[ ei ].push_back( Rule{ to, std::move( guard ), std::move( action ) } );
+        return *this;
     }
 
-    void onInternal( StateEnum state, EventEnum event, InternalAction action ) {
-        const auto key       = std::make_pair( detail::toIndex( state ), detail::toIndex( event ) );
-        _internal_map[ key ] = std::move( action );
+    // ──────────────────────── 状态级回调 API ────────────────────────
+
+    /// 注册状态进入回调：无论从哪条边迁入，onEnter 总会触发一次
+    /// 对于自转移（from == to），不调用 onEnter/onExit
+    Fsm& onEnter( StateEnum state, std::function<void()> action ) {
+        auto si = detail::toIndex( state );
+        if ( si >= StateCapacity )
+            throw std::out_of_range( "[FSM] State index " + std::to_string( si ) + " >= capacity " + std::to_string( StateCapacity ) );
+        _onEnter[ si ] = std::move( action );
+        return *this;
     }
 
-    void onTransition( StateEnum from, EventEnum event, StateEnum to, Guard guard = {}, Action action = {} ) {
-        const auto key = std::make_pair( detail::toIndex( from ), detail::toIndex( event ) );
-        _transition_map[ key ].push_back( TransitionRule{ to, std::move( guard ), std::move( action ) } );
+    /// 注册状态退出回调：无论从哪条边迁出，onExit 总会触发一次
+    /// 对于自转移（from == to），不调用 onEnter/onExit
+    Fsm& onExit( StateEnum state, std::function<void()> action ) {
+        auto si = detail::toIndex( state );
+        if ( si >= StateCapacity )
+            throw std::out_of_range( "[FSM] State index " + std::to_string( si ) + " >= capacity " + std::to_string( StateCapacity ) );
+        _onExit[ si ] = std::move( action );
+        return *this;
     }
 
-    void onGlobalTransition( EventEnum event, StateEnum to, Guard guard = {}, Action action = {} ) {
-        _global_transition_map[ detail::toIndex( event ) ].push_back( TransitionRule{ to, std::move( guard ), std::move( action ) } );
+    /// 注册"未知转移"处理器（所有未 bind 的 (state, event) 触发）
+    Fsm& onUnknown( UnknownHandler handler ) {
+        _unknown = std::move( handler );
+        return *this;
     }
 
-    void onUnknownTransition( UnknownHandler handler ) {
-        _unknown_handler = std::move( handler );
+    // ──────────────────────── 日志 ────────────────────────
+    Fsm& setLogger( Logger logger, EnumToString s2s = nullptr, EnumToString e2s = nullptr ) {
+        _logger = std::move( logger );
+        _s2s    = std::move( s2s );
+        _e2s    = std::move( e2s );
+        return *this;
     }
 
-    void setLogger( Logger logger, EnumToString state_to_str = nullptr, EnumToString event_to_str = nullptr ) {
-        _logger       = std::move( logger );
-        _state_to_str = std::move( state_to_str );
-        _event_to_str = std::move( event_to_str );
-    }
-
+    // ──────────────────────── 运行时 API ────────────────────────
     void start() {
-        if ( _started.load( std::memory_order_acquire ) || _fatal_error.load( std::memory_order_acquire ) ) return;
+        if ( _started.load( std::memory_order_acquire ) || _fatal.load( std::memory_order_acquire ) ) return;
         _started.store( true, std::memory_order_release );
-        log( "[FSM] Started. Initial State: " + stateToStr( _current_state.load( std::memory_order_relaxed ) ) );
-        callEnter( _current_state.load( std::memory_order_relaxed ) );
+        log( "[FSM] Started. Initial: " + stateStr( _state.load() ) );
     }
 
-    // 【修复1：彻底解决 reset 与 dispatchEvents 之间的并发竞态，利用自旋等待确保事务安全退出】
     void reset( StateEnum safe_state ) {
-        // 1. 挂起免打扰牌，迫使当前或将来的 dispatch 退出/拒绝服务
-        _fatal_error.store( true, std::memory_order_release );
+        _fatal.store( true, std::memory_order_release );
 
-        // 2. 自旋等待当前正在执行的 dispatch 事件退出
-        while ( _is_dispatching.load( std::memory_order_acquire ) ) {
+        while ( _dispatching.load( std::memory_order_acquire ) ) {
             std::this_thread::yield();
         }
 
-        // 3. 此时已经绝对安全，开始清理并重置状态
-        std::lock_guard<std::mutex> lock( _queue_mutex );
-        std::queue<EventData>       empty;
-        std::swap( _event_queue, empty );
+        {
+            std::lock_guard<std::mutex> lock( _q_mtx );
+            std::queue<EventData>       empty;
+            std::swap( _q, empty );
+        }
 
-        _current_state.store( safe_state, std::memory_order_release );
-        _fatal_error.store( false, std::memory_order_release );
+        _state.store( safe_state, std::memory_order_release );
+        _fatal.store( false, std::memory_order_release );
         _started.store( false, std::memory_order_release );
-        log( "[FSM] Reset triggered. Safe State: " + stateToStr( safe_state ) );
+        log( "[FSM] Reset → " + stateStr( safe_state ) );
     }
 
-    void postEvent( EventEnum event, const EventContext& ctx = EventContext{} ) {
-        if ( _fatal_error.load( std::memory_order_relaxed ) ) {
-            log( "[FSM WARNING] Fsm is FATAL or Resetting. Ignored event: " + eventToStr( event ) );
+    void postEvent( EventEnum event, const EventContext& ctx = {} ) {
+        if ( _fatal.load( std::memory_order_relaxed ) ) {
+            log( "[FSM WARN] Fatal — event dropped: " + eventStr( event ) );
             return;
         }
 
-        std::lock_guard<std::mutex> lock( _queue_mutex );
-        if ( _event_queue.size() >= _max_queue_size ) {
-            log( "[FSM WARNING] Event queue full! Dropping oldest event." );
-            _event_queue.pop();
+        std::lock_guard<std::mutex> lock( _q_mtx );
+        if ( _q.size() >= _max_queue ) {
+            log( "[FSM WARN] Queue full — dropping oldest" );
+            _q.pop();
         }
-        _event_queue.push( { event, ctx } );
+        _q.push( { event, ctx } );
     }
 
     void dispatchEvents() {
-        if ( _fatal_error.load( std::memory_order_relaxed ) ) return;
-        if ( _is_dispatching.exchange( true, std::memory_order_acquire ) ) return;
+        if ( _fatal.load( std::memory_order_relaxed ) ) return;
+        if ( _dispatching.exchange( true, std::memory_order_acquire ) ) return;
 
-        struct DispatchGuard {
-            std::atomic<bool>& flag;
-            ~DispatchGuard() { flag.store( false, std::memory_order_release ); }
-        } guard{ _is_dispatching };
+        struct Guard {
+            std::atomic<bool>& f;
+            ~Guard() { f.store( false, std::memory_order_release ); }
+        } guard{ _dispatching };
 
         while ( true ) {
-            // 如果外部调用了 reset() 置高了 fatal_error，优雅且迅速地中断消费循环
-            if ( _fatal_error.load( std::memory_order_acquire ) ) break;
+            if ( _fatal.load( std::memory_order_acquire ) ) break;
 
             EventData e;
             {
-                std::lock_guard<std::mutex> lock( _queue_mutex );
-                if ( _event_queue.empty() ) break;
-                e = std::move( _event_queue.front() );
-                _event_queue.pop();
+                std::lock_guard<std::mutex> lock( _q_mtx );
+                if ( _q.empty() ) break;
+                e = std::move( _q.front() );
+                _q.pop();
             }
-            processEventInternal( e.event, e.ctx );
+            process( e.event, e.ctx );
         }
     }
 
-    StateEnum currentState() const noexcept { return _current_state.load( std::memory_order_acquire ); }
-    bool      isFatal() const noexcept { return _fatal_error.load( std::memory_order_acquire ); }
+    StateEnum currentState() const noexcept { return _state.load( std::memory_order_acquire ); }
+    bool      isFatal() const noexcept { return _fatal.load( std::memory_order_acquire ); }
 
 private:
-    struct TransitionRule {
-        StateEnum _to;
-        Guard     _guard;
-        Action    _action;
+    struct Rule {
+        StateEnum to;
+        Guard     guard;
+        Action    action;
     };
-
     struct EventData {
         EventEnum    event;
         EventContext ctx;
     };
 
-    FsmResult processEventInternal( EventEnum event, const EventContext& ctx ) {
-        // 【修复2：统一视图。将 load() 缓存到局部变量，解决由于竞态带来的日志与逻辑状态不一致问题】
-        const auto current_s = _current_state.load( std::memory_order_relaxed );
-        const auto state_idx = detail::toIndex( current_s );
-        const auto event_idx = detail::toIndex( event );
-        const auto key       = std::make_pair( state_idx, event_idx );
+    // ──────── 事件处理 ────────
+    FsmResult process( EventEnum event, const EventContext& ctx ) {
+        auto si       = detail::toIndex( _state.load( std::memory_order_relaxed ) );
+        auto ei       = detail::toIndex( event );
+        bool g_reject = false;
 
-        log( "[FSM] Processing Event: " + eventToStr( event ) + " in State: " + stateToStr( current_s ) );
-        bool guard_rejected = false;
+        // 热路径 debug 断言：状态/事件枚举值不应超容
+        assert( si < StateCapacity && "State index out of range" );
+        assert( ei < EventCapacity && "Event index out of range" );
 
-        const auto global_it = _global_transition_map.find( event_idx );
-        if ( global_it != _global_transition_map.end() ) {
-            if ( executeTransition( global_it->second, ctx, event ) ) return FsmResult::Handled;
-            guard_rejected = true;
-        }
+        log( "[FSM] Event: " + eventStr( event ) + " @ " + stateStr( _state.load() ) );
 
-        const auto transition_it = _transition_map.find( key );
-        if ( transition_it != _transition_map.end() ) {
-            if ( executeTransition( transition_it->second, ctx, event ) ) return FsmResult::Handled;
-            guard_rejected = true;
-        }
+        // 1) 全局规则（优先级最高）
+        if ( tryRules( _global[ ei ], ctx, event, g_reject ) ) return FsmResult::Handled;
 
-        const auto internal_it = _internal_map.find( key );
-        if ( internal_it != _internal_map.end() && internal_it->second ) {
-            internal_it->second( ctx );
-            log( "[FSM] Triggered Internal Action." );
-            return FsmResult::Handled;
-        }
+        // 2) 状态规则
+        if ( tryRules( _table[ si ][ ei ], ctx, event, g_reject ) ) return FsmResult::Handled;
 
-        if ( _unknown_handler && !guard_rejected ) {
-            log( "[FSM] Unknown Event." );
-            _unknown_handler( current_s, event, ctx );
+        // 3) Unknown handler
+        if ( _unknown && !g_reject ) {
+            _unknown( _state.load(), event, ctx );
+            log( "[FSM] Unknown event → handler" );
             return FsmResult::Unknown;
         }
 
-        log( guard_rejected ? "[FSM] Event Guard Rejected." : "[FSM] Event Ignored." );
-        return guard_rejected ? FsmResult::GuardRejected : FsmResult::Ignored;
+        log( g_reject ? "[FSM] Guard rejected" : "[FSM] Ignored" );
+        return g_reject ? FsmResult::GuardRejected : FsmResult::Ignored;
     }
 
-    bool executeTransition( const std::vector<TransitionRule>& rules, const EventContext& ctx, EventEnum event ) {
-        for ( const auto& rule : rules ) {
-            if ( rule._guard && !rule._guard( ctx ) ) continue;
-
-            StateEnum old_state = _current_state.load( std::memory_order_relaxed );
-
-            try {
-                callExit( old_state );
-                if ( rule._action ) rule._action( ctx );
-
-                _current_state.store( rule._to, std::memory_order_release );
-                log( "[FSM] Transition: " + stateToStr( old_state ) + " -(" + eventToStr( event ) + ")-> " + stateToStr( rule._to ) );
-
-                callEnter( rule._to );
-                return true;
+    bool tryRules( const std::vector<Rule>& rules, const EventContext& ctx, EventEnum event, bool& g_reject ) {
+        for ( const auto& r : rules ) {
+            if ( r.guard && !r.guard( ctx ) ) {
+                g_reject = true;
+                continue;
             }
-            catch ( const std::exception& e ) {
-                _current_state.store( old_state, std::memory_order_release );
-                _fatal_error.store( true, std::memory_order_release );
-
-                log( std::string( "[FSM FATAL ERROR] Exception during transition: " ) + e.what() + ". State rolled back to: " + stateToStr( old_state ) );
-                throw;
-            }
-            catch ( ... ) {
-                _current_state.store( old_state, std::memory_order_release );
-                _fatal_error.store( true, std::memory_order_release );
-
-                log( "[FSM FATAL ERROR] Unknown exception during transition! State rolled back." );
-                throw;
-            }
+            execute( r, ctx, event );
+            return true;
         }
         return false;
     }
 
-    void callEnter( StateEnum state ) {
-        const auto it = _enter_map.find( detail::toIndex( state ) );
-        if ( it != _enter_map.end() && it->second ) {
-            it->second();
+    void execute( const Rule& r, const EventContext& ctx, EventEnum event ) {
+        StateEnum old        = _state.load( std::memory_order_relaxed );
+        bool      self_trans = ( old == r.to );
+        try {
+            // 自转移：仅执行 action，不触发 onEnter/onExit
+            if ( !self_trans && _onExit[ detail::toIndex( old ) ] )
+                _onExit[ detail::toIndex( old ) ]();
+
+            if ( r.action ) r.action( ctx );
+
+            if ( !self_trans && _onEnter[ detail::toIndex( r.to ) ] )
+                _onEnter[ detail::toIndex( r.to ) ]();
+
+            _state.store( r.to, std::memory_order_release );
+            log( "[FSM] " + stateStr( old ) + " —(" + eventStr( event ) + ")—> " + stateStr( r.to ) );
+        }
+        catch ( const std::exception& e ) {
+            // _state 尚未被修改（store 在 try 块最末），不需要回滚写入。
+            // 但物理副作用（onExit 已执行）不可逆，因此必须 Fatal 锁定。
+            _fatal.store( true, std::memory_order_release );
+            log( std::string( "[FSM FATAL] " ) + e.what() + " | state remains " + stateStr( old ) );
+            throw;
+        }
+        catch ( ... ) {
+            _fatal.store( true, std::memory_order_release );
+            log( "[FSM FATAL] Unknown exception | state remains " + stateStr( old ) );
+            throw;
         }
     }
 
-    void callExit( StateEnum state ) {
-        const auto it = _exit_map.find( detail::toIndex( state ) );
-        if ( it != _exit_map.end() && it->second ) {
-            it->second();
-        }
+    // ──────── 日志辅助 ────────
+    std::string stateStr( StateEnum s ) const {
+        return _s2s ? _s2s( detail::toIndex( s ) ) : std::to_string( detail::toIndex( s ) );
+    }
+    std::string eventStr( EventEnum e ) const {
+        return _e2s ? _e2s( detail::toIndex( e ) ) : std::to_string( detail::toIndex( e ) );
+    }
+    void log( const std::string& msg ) const {
+        if ( _logger ) _logger( msg );
     }
 
-    std::string stateToStr( StateEnum s ) const { return _state_to_str ? _state_to_str( detail::toIndex( s ) ) : std::to_string( detail::toIndex( s ) ); }
-    std::string eventToStr( EventEnum e ) const { return _event_to_str ? _event_to_str( detail::toIndex( e ) ) : std::to_string( detail::toIndex( e ) ); }
-    void        log( const std::string& msg ) const {
-               if ( _logger ) _logger( msg );
-    }
+    // ──────── 数据成员 ────────
+    std::vector<Rule>     _table[ StateCapacity ][ EventCapacity ];  // 状态 × 事件 → 规则列表
+    std::vector<Rule>     _global[ EventCapacity ];                  // 全局事件 → 规则列表
+    std::function<void()> _onEnter[ StateCapacity ];                 // 每状态的进入回调
+    std::function<void()> _onExit[ StateCapacity ];                  // 每状态的退出回调
+    UnknownHandler        _unknown;
 
-    std::atomic<StateEnum> _current_state;
-    std::atomic<bool>      _started;
-    std::atomic<bool>      _fatal_error;
+    std::atomic<StateEnum> _state;
+    std::atomic<bool>      _started{ false };
+    std::atomic<bool>      _fatal{ false };
+    std::atomic<bool>      _dispatching{ false };
 
-    using StateTable            = std::unordered_map<size_t, StateCallback>;
-    using InternalTable         = std::unordered_map<std::pair<size_t, size_t>, InternalAction, detail::StateEventHash>;
-    using TransitionTable       = std::unordered_map<std::pair<size_t, size_t>, std::vector<TransitionRule>, detail::StateEventHash>;
-    using GlobalTransitionTable = std::unordered_map<size_t, std::vector<TransitionRule>>;
-
-    StateTable            _enter_map;
-    StateTable            _exit_map;
-    InternalTable         _internal_map;
-    TransitionTable       _transition_map;
-    GlobalTransitionTable _global_transition_map;
-    UnknownHandler        _unknown_handler;
-
-    size_t                _max_queue_size;
-    std::mutex            _queue_mutex;
-    std::queue<EventData> _event_queue;
-    std::atomic<bool>     _is_dispatching{ false };
+    size_t                _max_queue;
+    std::mutex            _q_mtx;
+    std::queue<EventData> _q;
 
     Logger       _logger;
-    EnumToString _state_to_str;
-    EnumToString _event_to_str;
+    EnumToString _s2s;
+    EnumToString _e2s;
 };
 
 }  // namespace fsm
-
-UTILS_NS_END
 
 #endif /* UTILS_FSM_FSM_H */
